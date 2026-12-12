@@ -10,6 +10,7 @@ import { CODEX_TRUST_PATH, CODEX_UNTRUSTED_FIX, codexTrustEntries, listPluginHoo
 import type { PluginHook } from "./codex-trust.ts";
 import { listCopilotHooks } from "./copilot-hooks.ts";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -70,7 +71,11 @@ export interface SetupOptions extends SetupContext {
   onAgent?: (id: AgentId, phase: "start" | "done", res?: AgentResult) => void;
 }
 
-interface Entry { agent: AgentId; file?: string; existed?: boolean; backup?: string; undo?: { bin: string; args: string[] }; ran?: { bin: string; args: string[] }; }
+/** D-OC2-REMOVE-1: one key setup set in a host config file, as the key editor reported it (path = the key path joined by "."). */
+interface KeyEdit { path: string; before?: unknown; after?: unknown; }
+/** `wrote`: sha256 of the bytes setup wrote. `format` and `keys`: set when the key editor made the edit, so --remove can
+ *  undo setup's own keys in a file someone changed after setup (D-OC2-REMOVE-1). */
+interface Entry { agent: AgentId; file?: string; existed?: boolean; backup?: string; wrote?: string; format?: HostConfigFormat; keys?: KeyEdit[]; undo?: { bin: string; args: string[] }; ran?: { bin: string; args: string[] }; }
 interface Manifest { runId: string; path: string; entries: Entry[]; }
 
 // ---------- small helpers ----------
@@ -165,7 +170,7 @@ function parseFail(_row: CheckRow, file: string, cause?: unknown): string {
 
 // ---------- plan ----------
 
-interface FileEdit { file: string; before: string | undefined; after: string; changes: Change[]; plain?: boolean; }
+interface FileEdit { file: string; before: string | undefined; after: string; changes: Change[]; plain?: boolean; format?: HostConfigFormat; }
 interface Plan { edits: FileEdit[]; cli: string[][]; refresh: string[][]; }
 
 type Json = Record<string, unknown>;
@@ -262,7 +267,7 @@ function planJsonKeys(row: CheckRow, edits: FileEdit[], file: string, format: Ho
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
   if (prior) { prior.after = res.text; prior.changes.push(...changes); }
-  else edits.push({ file, before: text, after: res.text, changes });
+  else edits.push({ file, before: text, after: res.text, changes, format });
 }
 
 /** D-HA-CODEX-TRUST-1: one [hooks.state."<key>"] table per own handler in the planned hooks.json, chained on any
@@ -280,7 +285,7 @@ function planCodexTrust(row: CheckRow, edits: FileEdit[], hooksFile: string, fil
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
   if (prior) { prior.after = res.text; prior.changes.push(...changes); }
-  else edits.push({ file, before: text, after: res.text, changes });
+  else edits.push({ file, before: text, after: res.text, changes, format: "toml" });
 }
 
 /** D-HF-OPENCODE-GATE-1: OpenCode 1.19.5 loads every entry of the plugin list and skips a missing file without an
@@ -415,7 +420,7 @@ function planRow(row: CheckRow, listed: boolean, stale: boolean, env: SetupConte
     let res;
     try { res = editHostConfigText(row.id, c.file, before ?? "", c.format, ownConfigEdits(row, c, before ?? "")); }
     catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, c.file, e)); throw e; }
-    if (res.edits.length) edits.push({ file: c.file, before, after: res.text, changes: res.edits.map((e) => ({ file: c.file, ...e })) });
+    if (res.edits.length) edits.push({ file: c.file, before, after: res.text, changes: res.edits.map((e) => ({ file: c.file, ...e })), format: c.format });
   }
   for (const hf of row.hookFiles) { const e = planHookFile(row, hf); if (e) edits.push(e); }
   planHookInstall(row, edits, env);
@@ -1165,7 +1170,7 @@ function codexCacheEdits(row: CheckRow, found: string[]): FileEdit[] {
       const res = editHostConfigText(row.id, c.file, text, c.format, [[c.key, undefined]]);
       const run = isObj(cur) ? [cur.command, ...(Array.isArray(cur.args) ? cur.args : [])].filter((x) => typeof x === "string").join(" ") : "";
       found.push(`${c.file}: [${c.key.join(".")}] runs ${run}`);
-      if (res.edits.length) edits.push({ file: c.file, before: text, after: res.text, changes: res.edits.map((e) => ({ file: c.file, ...e })) });
+      if (res.edits.length) edits.push({ file: c.file, before: text, after: res.text, changes: res.edits.map((e) => ({ file: c.file, ...e })), format: c.format });
     }
   }
   const h = row.hookInstall;
@@ -1211,8 +1216,7 @@ async function codexCacheResult(row: CheckRow, ctx: SetupContext, apply?: { run:
       for (const e of edits) {
         assertWritable(row, e.file);
         const raw = readRaw(e.file);
-        apply.run.record({ agent: row.id, file: e.file, existed: raw !== undefined }, raw);
-        atomicWrite(e.file, raw === undefined ? e.after : withLayout(e.after, hostLayout(raw)));
+        apply.run.write(row.id, e.file, raw, raw === undefined ? e.after : withLayout(e.after, hostLayout(raw)), e);
       }
     } catch (e) {
       apply.run.rollback(row.id, ctx.env);
@@ -1235,8 +1239,7 @@ function trustPluginHooks(row: CheckRow, ctx: SetupContext, apply: { run: Run; d
   if (!apply.dryRun) {
     assertWritable(row, file);
     const raw = readRaw(file);
-    apply.run.record({ agent: row.id, file, existed: raw !== undefined }, raw);
-    atomicWrite(file, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)));
+    apply.run.write(row.id, file, raw, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)), { format: "toml", changes: edit.edits });
   }
   return edit.edits.map((e) => ({ file, ...e }));
 }
@@ -1307,8 +1310,7 @@ async function enableCopilotHooks(row: CheckRow, ctx: SetupContext, run: Run): P
   assertWritable(row, settings);
   makeCopilotDirs([settings], ctx);
   const raw = readRaw(settings);
-  run.record({ agent: row.id, file: settings, existed: raw !== undefined }, raw);
-  atomicWrite(settings, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)));
+  run.write(row.id, settings, raw, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)), { format: "jsonc", changes: edit.edits });
   return edit.edits.map((e) => ({ file: settings, ...e }));
 }
 const isObjSetup = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -1361,6 +1363,13 @@ class Run {
     this.manifest.entries.push(e);
     this.save();
   }
+  /** Back up `raw`, then write `text`. For a key editor edit (`format` set) the entry also keeps a digest of `text` and the
+   *  keys it set: --remove then tells a file nobody changed since setup from one the host or the user edited (D-OC2-REMOVE-1). */
+  write(agent: AgentId, file: string, raw: string | undefined, text: string, edit: { format?: HostConfigFormat; changes: readonly Change[] }): void {
+    const keys = edit.format === undefined ? undefined : edit.changes.map((c): KeyEdit => ({ path: String(c.path), before: c.before, after: c.after }));
+    this.record({ agent, file, existed: raw !== undefined, ...(keys ? { wrote: digest(text), format: edit.format, keys } : {}) }, raw);
+    atomicWrite(file, text);
+  }
   /** Returns the host undo commands that did not finish (#1476 D-1476-PI-UNDO-1). */
   rollback(agent: AgentId, env: SetupContext["env"]): string[] {
     if (!this.manifest) return [];
@@ -1382,10 +1391,107 @@ function undo(dir: string, entries: Entry[], env: SetupContext["env"]): string[]
       continue;
     }
     if (!e.file) continue;
-    if (e.existed && e.backup) atomicWrite(e.file, readFileSync(path.join(dir, e.backup), "utf8"));
+    const base = e.existed && e.backup ? readFileSync(path.join(dir, e.backup), "utf8") : undefined;
+    const now = e.keys !== undefined ? readRaw(e.file) : undefined;
+    if (now !== undefined && digest(now) !== e.wrote) { undoKeys(e, now, base); continue; } // D-OC2-REMOVE-1
+    if (base !== undefined) atomicWrite(e.file, base);
     else unlinkWithRetry(e.file); // D-WIN-ATOMIC-4
   }
   return left;
+}
+
+const digest = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+/** D-OC2-REMOVE-1 (ADR-0019: setup owns only its own keys). The file changed after setup: the host's own remove
+ *  (`opencode plugin remove` leaves "plugins": []) or a user edit. --remove then undoes only the keys setup set, and only
+ *  where they still hold setup's value; a list loses only the items setup added. Every other key, and a key someone
+ *  changed since, stays as it is now. A parent object setup made goes too when it is empty; a file setup made goes when
+ *  it is empty. A file that no longer parses stays as the user has it. */
+function undoKeys(e: Entry, now: string, base: string | undefined): void {
+  const file = e.file!, format = e.format!, text = hostText(now);
+  let res;
+  try {
+    const doc = parseHostConfig(e.agent, file, text, format);
+    const was = base === undefined ? {} : parseHostConfig(e.agent, file, hostText(base), format);
+    res = editHostConfigText(e.agent, file, text, format, keyUndos(doc, was, e.keys!));
+    if (base === undefined && isEmptyDoc(parseHostConfig(e.agent, file, res.text, format))) { unlinkWithRetry(file); return; }
+  } catch { return; }
+  if (!res.edits.length) return;
+  // Setup appends each TOML table after a blank line (replaceToml); the drop keeps those lines, so the end of the file
+  // goes back to the newlines it had before setup.
+  const extra = format === "toml" ? endNewlines(res.text) - Math.max(1, endNewlines(hostText(base ?? ""))) : 0;
+  atomicWrite(file, withLayout(extra > 0 ? res.text.slice(0, -extra) : res.text, hostLayout(now)));
+}
+
+function endNewlines(text: string): number {
+  let n = 0;
+  while (n < text.length && text[text.length - 1 - n] === "\n") n += 1;
+  return n;
+}
+
+const isEmptyDoc = (v: unknown): boolean => isObj(v) && Object.keys(v).length === 0;
+
+/** The value a key setup set goes back to: setup's value gives the value before setup; in a list someone changed, only
+ *  the items setup added go (a list setup made goes when nothing else is in it); in an object that was there before setup
+ *  (a hooks map), each member setup changed goes back the same way; any other value stays. */
+function undoValue(cur: unknown, k: KeyEdit): unknown {
+  if (same(cur, k.after)) return k.before;
+  if (isObj(cur) && isObj(k.after) && isObj(k.before)) {
+    const out: Json = { ...cur };
+    for (const [m, after] of Object.entries(k.after)) {
+      if (same(k.before[m], after) || !(m in out)) continue;
+      const next = undoValue(out[m], { path: m, before: k.before[m], after });
+      if (next === undefined) delete out[m];
+      else out[m] = next;
+    }
+    return out;
+  }
+  if (!Array.isArray(cur) || !Array.isArray(k.after)) return cur;
+  const had = Array.isArray(k.before) ? k.before : [];
+  const added = k.after.filter((x) => !had.some((b) => same(b, x)));
+  const keep = cur.filter((x) => !added.some((a) => same(a, x)));
+  return keep.length === 0 && k.before === undefined ? undefined : keep;
+}
+
+/** The key edits that undo `keys` in `doc` (a parsed host config), with the empty parents setup made (absent in `was`). */
+function keyUndos(doc: unknown, was: unknown, keys: readonly KeyEdit[]): [string[], unknown][] {
+  const out: [string[], unknown][] = [];
+  const after = structuredClone(doc) as Json;
+  const walk = (node: unknown, at: string[]): void => {
+    if (!isObj(node)) return;
+    for (const [k, v] of Object.entries(node)) {
+      const key = [...at, k], joined = key.join(".");
+      const own = keys.find((x) => x.path === joined);
+      if (own === undefined) { if (keys.some((x) => x.path.startsWith(joined + "."))) walk(v, key); continue; }
+      const next = undoValue(v, own);
+      if (same(next, v)) continue;
+      out.push([key, next]);
+      setAt(after, key, next);
+    }
+  };
+  walk(doc, []);
+  for (const [key, next] of [...out]) {
+    if (next !== undefined) continue;
+    for (let n = key.length - 1; n > 0; n--) {
+      const parent = key.slice(0, n);
+      if (!isEmptyDoc(valueAt(after, parent)) || valueAt(was, parent) !== undefined) break;
+      out.push([parent, undefined]);
+      setAt(after, parent, undefined);
+    }
+  }
+  return out;
+}
+
+function valueAt(doc: unknown, key: readonly string[]): unknown {
+  let cur = doc;
+  for (const k of key) { if (!isObj(cur)) return undefined; cur = cur[k]; }
+  return cur;
+}
+function setAt(doc: Json, key: readonly string[], value: unknown): void {
+  const parent = valueAt(doc, key.slice(0, -1));
+  if (!isObj(parent)) return;
+  if (value === undefined) delete parent[key[key.length - 1]];
+  else parent[key[key.length - 1]] = value;
 }
 
 /** D-COPILOT-PRIVATE-DIR-1 (#1432): Copilot CLI makes its storage dir (COPILOT_HOME, else ~/.copilot) with mode 700 and refuses
@@ -1538,8 +1644,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     for (const e of plan.edits) {
       assertWritable(row, e.file);
       const raw = readRaw(e.file); // the backup holds the bytes as they were, BOM and CRLF included
-      run.record({ agent: row.id, file: e.file, existed: raw !== undefined }, raw);
-      atomicWrite(e.file, e.plain || raw === undefined ? e.after : withLayout(e.after, hostLayout(raw)));
+      run.write(row.id, e.file, raw, e.plain || raw === undefined ? e.after : withLayout(e.after, hostLayout(raw)), e);
     }
     for (const args of plan.cli) {
       const r = runBin(row.cli!.bin, args, ctx.env, row.cli!.input ?? "", INSTALL_TIMEOUT_MS);
@@ -1707,7 +1812,8 @@ function isTrust(row: CheckRow, c: Change): boolean {
   return h.kind === "file" && h.trust !== undefined && c.file === h.trust && typeof c.path === "string" && c.path.startsWith(CODEX_TRUST_PATH);
 }
 
-/** setup --remove: undo every recorded run, newest first, so each touched file gets its pre-setup bytes back. */
+/** setup --remove: undo every recorded run, newest first. A touched file nobody changed since setup gets its pre-setup bytes
+ *  back; in one the host or the user changed, only setup's own keys are undone (D-OC2-REMOVE-1). */
 export function runRemove(opts: { home: string; env?: SetupContext["env"] }): { exitCode: number; restored: number; error?: string } {
   const env = opts.env ?? process.env;
   const root = dataRootOf(env, opts.home); // #1318 D-DATA-DIR-ENV-1
