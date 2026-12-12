@@ -308,6 +308,36 @@ rl.on("line", (l) => {
     assert.equal(existsSync(kiro), false);
   });
 
+  // D-OC2-REMOVE-1 (#1482 lane, r131): OpenCode 2's own install (`opencode plugin add context-mode`) writes "plugins" into
+  // the opencode.json setup edits (D-OC2-NATIVE-CMD-1). The documented removal runs `opencode plugin remove context-mode`
+  // first, then `context-mode setup --remove`. Real @opencode/cli 2.5.1: the host left `"plugins": []`, then --remove wrote
+  // the whole pre-setup backup back, so `"plugins": ["context-mode"]` returned and a key the user added after setup was lost.
+  // ADR-0019: setup touches only keys context-mode owns; --remove undoes setup's own changes and keeps every later edit.
+  test("[D-OC2-REMOVE-1] setup --remove after the host removed its own plugin entry keeps it removed and keeps a key the user added after setup", async (t) => {
+    const s = sandbox(t);
+    const file = put(path.join(s.home, ".config", "opencode", "opencode.json"), `{\n  "model": "user/model",\n  "plugins": ["context-mode"]\n}\n`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"], runId: "r1" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents, null, 2));
+    const set = JSON.parse(readFileSync(file, "utf8"));
+    assert.ok(set.mcp?.["context-mode"], "setup wrote its MCP entry");
+    // `opencode plugin remove context-mode` (OpenCode 2.5.1 leaves an empty list), then the user adds a key.
+    writeFileSync(file, JSON.stringify({ ...set, plugins: [], theme: "user-theme" }, null, 2) + "\n");
+    const rm = runRemove({ home: s.home, env: s.env });
+    assert.equal(rm.exitCode, 0, JSON.stringify(rm));
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { model: "user/model", plugins: [], theme: "user-theme" });
+  });
+
+  test("[D-OC2-REMOVE-1] setup --remove keeps a line the user added to a touched file after setup, and still drops setup's own entries", async (t) => {
+    const s = sandbox(t);
+    const codexToml = put(path.join(s.home, ".codex", "config.toml"), `model = "o3"\n`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents, null, 2));
+    writeFileSync(codexToml, readFileSync(codexToml, "utf8").replace('model = "o3"\n', 'model = "o3"\napproval_policy = "never"\n'));
+    const rm = runRemove({ home: s.home, env: s.env });
+    assert.equal(rm.exitCode, 0, JSON.stringify(rm));
+    assert.equal(readFileSync(codexToml, "utf8"), `model = "o3"\napproval_policy = "never"\n`);
+  });
+
   test("setup: host files with a BOM and CRLF (PowerShell 5 UTF8) parse, are edited, and keep their layout; the backup holds the original bytes (CC-WIN-3)", async (t) => {
     const s = sandbox(t);
     const bom = "\uFEFF";
