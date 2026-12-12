@@ -502,7 +502,7 @@ var DECISION_ANSWERS_KEY = "answers";
 var DECISION_OPTION_KEY = "option";
 var DECISION_LABEL_JOIN = " | ";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "3fd9683e44ffdd6efd07831f78a9aabea2aca1e4" : void 0;
+var BUNDLE_SHA = true ? "1748dcbae5b96b9480b9a301d5022868f1a9f339" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -22018,6 +22018,9 @@ function unknownSource(db, scope, ctx, given) {
   const more = rows.length > STORED_SOURCES_SHOWN ? ", ..." : "";
   return line + "\nStored sources, newest first: " + names.join(", ") + more + ". " + callText([], scope, void 0, 'sort:"timeline"') + " lists them all.";
 }
+function handleIds(pick2) {
+  return pick2 !== null && pick2.via === "handle" && pick2.id !== null ? [pick2.id] : void 0;
+}
 function named(given, pick2) {
   if (given === void 0 || pick2 === null) return { arg: given, note: null, pick: null, lost: null };
   const arg = pick2.id !== null && isLongLabel(given) ? sourceHandle(pick2.id) : given;
@@ -22045,14 +22048,14 @@ function decisionQueries(input) {
 function pageSize(input) {
   return input.source === DECISION_SOURCE ? SEARCH_PAGE_SIZE : SEARCH_REPLY_HITS;
 }
-function page(db, q, input, scope, ctx, offset, extra = 0, h9 = { n: 0, list: true }) {
+function page(db, q, input, scope, ctx, offset, extra = 0, h9 = { n: 0, list: true }, ids) {
   const size = pageSize(input) + extra;
   if (input.source === DECISION_SOURCE && q.trim() === "") {
     return ftsListSource(db, DECISION_SOURCE, scope, ctx.project, ctx.sessionId, size, offset);
   }
-  const hits = ftsQuery(db, q, scope, ctx.project, ctx.sessionId, size, offset, input.source);
+  const hits = ftsQuery(db, q, scope, ctx.project, ctx.sessionId, size, offset, input.source, ids);
   if (hits.length > 0 || input.source === void 0) return hits;
-  const any2 = offset === 0 ? hits : ftsQuery(db, q, scope, ctx.project, ctx.sessionId, 1, 0, input.source);
+  const any2 = offset === 0 ? hits : ftsQuery(db, q, scope, ctx.project, ctx.sessionId, 1, 0, input.source, ids);
   if (any2.length > 0) return hits;
   h9.n++;
   if (!h9.list) return [];
@@ -22145,15 +22148,16 @@ function relevance(db, given, scope, ctx, nm, ms, indexed) {
   const mem = ms.named || offset === 0 ? memoryChunks(ms.rows) : [];
   const count2 = (hits, n) => ms.named ? Math.min(n, hits.length) : contentIn(hits, n);
   const h9 = { n: 0, list: false };
+  const ids = handleIds(nm.pick);
   const listed = [];
   const fetched = input.queries.map((q, qi) => {
     if (ms.named) {
       const want = offset + size + 1;
-      const content2 = indexed ? ftsQuery(db, q, scope, ctx.project, ctx.sessionId, want, 0, input.source) : [];
+      const content2 = indexed ? ftsQuery(db, q, scope, ctx.project, ctx.sessionId, want, 0, input.source, ids) : [];
       return mergeMemory(content2, memoryHits(mem, q, want)).slice(offset, want);
     }
     const before = h9.n;
-    const content = page(db, q, input, scope, ctx, offset, 1, h9);
+    const content = page(db, q, input, scope, ctx, offset, 1, h9, ids);
     if (h9.n > before) listed.push(qi);
     return mem.length === 0 ? content : mergeMemory(content, memoryHits(mem, q, MEMORY_HITS));
   });
